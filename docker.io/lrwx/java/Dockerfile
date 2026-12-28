@@ -1,13 +1,14 @@
-ARG BASE_TAG="latest" MAJOR="21"
-# Stage 1: Builder stage using official Eclipse Temurin JDK image
-FROM eclipse-temurin:${MAJOR}-jdk AS builder
+ARG BASE_TAG="dev" MAJOR="25" TEMURIN_TAG="jdk"
+# Stage 1: Builder stage using official Eclipse Temurin image
+FROM eclipse-temurin:${MAJOR}-${TEMURIN_TAG} AS builder
 
 ARG JLINK_ARGS="--strip-debug --no-man-pages --no-header-files --compress 2"
-ARG FLAVOUR="jre" JAVA_MODULES="java.base"
+ARG FLAVOUR="jdk" JAVA_MODULES="java.base"
 RUN <<-EOF
 set -eu
-if [ "${FLAVOUR}" = "jdk" ]; then
-    echo "FLAVOUR=jdk: Copying unstripped full JDK..."
+mkdir -p /opt/java
+if [ "${FLAVOUR}" = "jdk" ] || [ ! -x "${JAVA_HOME}/bin/jlink" ]; then
+    echo "FLAVOUR=${FLAVOUR}: Copying Java runtime from ${JAVA_HOME}..."
     cp -a "${JAVA_HOME}" /opt/java/home
 else
     echo "FLAVOUR=jre: Building custom minimal JRE via jlink..."
@@ -23,7 +24,7 @@ COPY --from=builder /opt/java/home /opt/java/home
 ENV JAVA_HOME="/opt/java/home"
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
-ARG RUN_USER="java"
+ARG RUN_USER="root"
 RUN <<-EOF
 set -eu
 if [ "${RUN_USER}" != "root" ]; then

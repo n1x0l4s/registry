@@ -1,17 +1,19 @@
 ARG BASE_TAG="runtime"
 FROM lrwx/uv-nvm:${BASE_TAG}
 
-RUN uv tool install --no-cache tccli
+ARG TCCLI_VERSION=""
+RUN uv tool install --no-cache "tccli${TCCLI_VERSION:+==${TCCLI_VERSION}}"
 VOLUME [ "/root/.tccli" ]
 
-ARG DEBIAN_FRONTEND=noninteractive
+ARG DEBIAN_FRONTEND=noninteractive UACME_REV=""
 ENV UACME_VERBOSE="2" UACME_TYPE="dns-01"
 RUN <<-EOF
 set -eu
-. /etc/os-release
+: "${UACME_REV}"
 apt-get update
-if [ -n "${VERSION_CODENAME:-}" ] && apt-cache policy uacme | grep -q "${VERSION_CODENAME}-backports"; then
-    apt-get install -t "${VERSION_CODENAME}-backports" uacme jq
+BCK_SUITE="$(awk '/-backports/{print $3; exit}' /etc/apt/sources.list.d/backports.list 2>/dev/null || true)"
+if [ -n "${BCK_SUITE}" ] && apt-cache policy uacme | grep -q "${BCK_SUITE}"; then
+    apt-get install -t "${BCK_SUITE}" uacme jq
 else
     apt-get install uacme jq
 fi

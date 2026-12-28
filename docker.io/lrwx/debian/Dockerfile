@@ -1,4 +1,4 @@
-ARG RELEASE=latest
+ARG RELEASE=stable-backports
 FROM debian:${RELEASE} AS base
 
 ARG TZ
@@ -22,19 +22,20 @@ APT::Install-Suggests "false";
 quiet "1";
 EOF
 
-ARG DEBIAN_FRONTEND=noninteractive APT_MIRROR EXTRA_PKG
+ARG DEBIAN_FRONTEND=noninteractive APT_MIRROR EXTRA_PKG UPSTREAM_REV
 RUN <<-EOF
 set -eu
-. /etc/os-release
-APT_SRC="/etc/apt/sources.list.d/debian.sources"
-BCK_SRC="/etc/apt/sources.list.d/backports.list"
+: "${UPSTREAM_REV:-}"
 COMP="main contrib non-free non-free-firmware"
-[ -s "${APT_SRC}" ] || APT_SRC="/etc/apt/sources.list"
-[ -n "${APT_MIRROR:-}" ] && sed -i "s|deb.debian.org|${APT_MIRROR}|g" "${APT_SRC}"
+APT_FILES=""
+for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [ -s "${f}" ] && APT_FILES="${APT_FILES} ${f}"
+done
+if [ -n "${APT_MIRROR:-}" ]; then
+    sed -i "s|deb.debian.org|${APT_MIRROR}|g" ${APT_FILES}
+fi
 apt-get update; apt-get install ca-certificates
-sed -i "s|http://|https://|g;s| main| ${COMP}|g" "${APT_SRC}"
-DEB_URL="https://${APT_MIRROR:-deb.debian.org}/debian"
-echo "deb ${DEB_URL} ${VERSION_CODENAME}-backports ${COMP}" > "${BCK_SRC}"
+sed -i "s|http://|https://|g;s| main\$| ${COMP}|g" ${APT_FILES}
 apt-get update
 [ -n "${EXTRA_PKG:-}" ] && apt-get install ${EXTRA_PKG}
 apt-get full-upgrade; apt-get clean; rm -rf /var/lib/apt/lists/*

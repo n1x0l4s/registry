@@ -1,8 +1,6 @@
 name: Build and Push TCCLI
 
 on:
-  schedule:
-    - cron: '0 2 * * *'
   push:
     paths:
       - 'docker.io/lrwx/tccli/**'
@@ -11,10 +9,32 @@ on:
     paths:
       - 'docker.io/lrwx/tccli/**'
       - '.github/workflows/docker-io-lrwx-tccli.yml'
+  workflow_call:
+    inputs:
+      base_tag:
+        description: 'lrwx/uv-nvm base image tag'
+        required: false
+        default: 'runtime'
+        type: string
+      tccli_version:
+        description: 'tccli PyPI version override'
+        required: false
+        default: ''
+        type: string
+      uacme_rev:
+        description: 'Debian apt revision hash for cache busting'
+        required: false
+        default: ''
+        type: string
+      extra_tag:
+        description: 'Additional image tag'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       BASE_TAG:
-        description: 'lrwx/debian base image tag'
+        description: 'lrwx/uv-nvm base image tag'
         required: false
         default: ''
         type: string
@@ -25,8 +45,8 @@ on:
         type: string
 
 concurrency:
-  group: ${{github.workflow}}-${{github.ref}}
-  cancel-in-progress: true
+  group: tccli-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -48,17 +68,19 @@ jobs:
       - name: Log in to DockerHub
         uses: docker/login-action@v4
         with:
-          username: ${{secrets.DOCKERHUB_USERNAME}}
-          password: ${{secrets.DOCKERHUB_TOKEN}}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Populate default input variables
         id: env
         run: |
           {
-          BASE_TAG="${{github.event.inputs.BASE_TAG||'runtime'}}"
+          BASE_TAG="${{ inputs.base_tag || github.event.inputs.BASE_TAG || 'runtime' }}"
+          TCCLI_VERSION="${{ inputs.tccli_version }}"
+          UACME_REV="${{ inputs.uacme_rev }}"
           echo "BASE_TAG=${BASE_TAG}"
-          echo "TZ=$(docker run --rm lrwx/debian:${BASE_TAG} cat /etc/timezone \
-          || echo 'Asia/Shanghai')"
+          echo "TCCLI_VERSION=${TCCLI_VERSION}"
+          echo "UACME_REV=${UACME_REV}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Extract Docker metadata
@@ -67,12 +89,8 @@ jobs:
         with:
           images: lrwx/tccli
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{steps.env.outputs.BASE_TAG}}
-            type=raw,value=git-{{commit_date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value={{date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value=${{github.event.inputs.EXTRA_TAG}},enable=${{github.event.inputs.EXTRA_TAG != ''}}
-
+            type=raw,value=latest
+            type=raw,value=${{ inputs.extra_tag || github.event.inputs.EXTRA_TAG }},enable=${{ (inputs.extra_tag || github.event.inputs.EXTRA_TAG) != '' }}
 
       - name: Build and push container image
         uses: docker/build-push-action@v7
@@ -80,11 +98,14 @@ jobs:
           context: .
           file: ./docker.io/lrwx/tccli/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{github.event_name != 'pull_request'}}
+          push: ${{ github.event_name != 'pull_request' }}
           provenance: false
-          tags: ${{steps.meta.outputs.tags}}
-          labels: ${{steps.meta.outputs.labels}}
-          annotations: ${{steps.meta.outputs.annotations}}
-          build-args: BASE_TAG=${{steps.env.outputs.BASE_TAG}}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            BASE_TAG=${{ steps.env.outputs.BASE_TAG }}
+            TCCLI_VERSION=${{ steps.env.outputs.TCCLI_VERSION }}
+            UACME_REV=${{ steps.env.outputs.UACME_REV }}
+          cache-from: type=gha,scope=tccli
+          cache-to: type=gha,mode=max,scope=tccli

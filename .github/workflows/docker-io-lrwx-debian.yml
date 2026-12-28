@@ -1,8 +1,6 @@
 name: Build and Push Debian
 
 on:
-  schedule:
-    - cron: '0 0 * * *'
   push:
     paths:
       - 'docker.io/lrwx/debian/**'
@@ -11,17 +9,55 @@ on:
     paths:
       - 'docker.io/lrwx/debian/**'
       - '.github/workflows/docker-io-lrwx-debian.yml'
+  workflow_call:
+    inputs:
+      flavour:
+        description: 'Debian image flavour'
+        required: false
+        default: 'stable'
+        type: string
+      upstream_rev:
+        description: 'Upstream revision hash for cache busting'
+        required: false
+        default: ''
+        type: string
+      tz:
+        description: 'Timezone (TZ)'
+        required: false
+        default: 'Asia/Shanghai'
+        type: string
+      release:
+        description: 'Upstream release tag override'
+        required: false
+        default: ''
+        type: string
+      apt_mirror:
+        description: 'APT mirror'
+        required: false
+        default: 'deb.debian.org'
+        type: string
+      extra_pkg:
+        description: 'Additional APT packages to install'
+        required: false
+        default: ''
+        type: string
+      extra_tag:
+        description: 'Additional image tag'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       FLAVOUR:
         description: 'Debian image flavour'
         required: false
-        default: 'runtime'
+        default: 'stable'
         type: choice
         options:
-          - 'runtime'
-          - 'baremin'
+          - 'stable'
           - 'develop'
+          - 'sid'
+          - 'baremin'
       TZ:
         description: 'Timezone (TZ)'
         required: false
@@ -33,9 +69,9 @@ on:
           - 'America/Los_Angeles'
           - 'America/New_York'
       RELEASE:
-        description: 'Upstream release tag'
+        description: 'Upstream release tag override'
         required: false
-        default: 'stable'
+        default: ''
         type: string
       APT_MIRROR:
         description: 'APT mirror'
@@ -53,16 +89,38 @@ on:
         default: ''
         type: string
 
-concurrency:
-  group: ${{github.workflow}}-${{github.ref}}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
 jobs:
-  build-and-push:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      flavours: ${{ steps.set.outputs.flavours }}
+    steps:
+      - name: Select target flavours
+        id: set
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_call" ]; then
+            FLAVOUR="${{ inputs.flavour || 'stable' }}"
+            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            FLAVOUR="${{ github.event.inputs.FLAVOUR || 'stable' }}"
+            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo 'flavours=["stable","develop","sid"]' >> "${GITHUB_OUTPUT}"
+          fi
+
+  build-and-push:
+    needs: plan
+    runs-on: ubuntu-latest
+    concurrency:
+      group: debian-${{ github.ref }}-${{ matrix.flavour }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: ${{ fromJson(needs.plan.outputs.flavours) }}
 
     steps:
       - name: Checkout source code
@@ -72,26 +130,53 @@ jobs:
         id: env
         run: |
           {
-          FLAVOUR=${{github.event.inputs.FLAVOUR||'runtime'}}
+          RAW_FLAVOUR="${{ matrix.flavour }}"
+          TZ="${{ inputs.tz || github.event.inputs.TZ || 'Asia/Shanghai' }}"
+          APT_MIRROR="${{ inputs.apt_mirror || github.event.inputs.APT_MIRROR || 'deb.debian.org' }}"
+          INPUT_RELEASE="${{ inputs.release || github.event.inputs.RELEASE }}"
+          EXTRA_PKG="${{ inputs.extra_pkg || github.event.inputs.EXTRA_PKG }}"
+          UPSTREAM_REV="${{ inputs.upstream_rev }}"
+
+          DEVELOP_PKGS="git yq neovim file iproute2 curl nmap libssl-dev build-essential pkg-config"
+          RUNTIME_PKGS="nvi file iproute2 curl"
+
+          IS_DEFAULT="false"
+          case "${RAW_FLAVOUR}" in
+            stable|runtime|rtm)
+              FLAVOUR="stable"
+              RELEASE="${INPUT_RELEASE:-stable-backports}"
+              EXTRA_PKG="${RUNTIME_PKGS} ${EXTRA_PKG}"
+              [ -z "${INPUT_RELEASE}" ] && IS_DEFAULT="true"
+              ;;
+            develop|dev|testing)
+              FLAVOUR="develop"
+              RELEASE="${INPUT_RELEASE:-testing-backports}"
+              EXTRA_PKG="${DEVELOP_PKGS} ${EXTRA_PKG}"
+              [ -z "${INPUT_RELEASE}" ] && IS_DEFAULT="true"
+              ;;
+            sid|unstable)
+              FLAVOUR="sid"
+              RELEASE="${INPUT_RELEASE:-unstable}"
+              EXTRA_PKG="${DEVELOP_PKGS} ${EXTRA_PKG}"
+              [ -z "${INPUT_RELEASE}" ] && IS_DEFAULT="true"
+              ;;
+            baremin)
+              FLAVOUR="baremin"
+              RELEASE="${INPUT_RELEASE:-stable-backports}"
+              ;;
+            *)
+              echo "ERR: Unknown flavour '${RAW_FLAVOUR}'" >&2
+              exit 1
+              ;;
+          esac
+
           echo "FLAVOUR=${FLAVOUR}"
-
-          TZ=${{github.event.inputs.TZ||'Asia/Shanghai'}}
           echo "TZ=${TZ}"
-
-          APT_MIRROR="${{github.event.inputs.APT_MIRROR||'deb.debian.org'}}"
           echo "APT_MIRROR=${APT_MIRROR}"
-
-          RELEASE="${{github.event.inputs.RELEASE}}"
-          EXTRA_PKG="${{github.event.inputs.EXTRA_PKG}}"
-          case "${FLAVOUR}" in
-          (*"runtime"*) RELEASE="${RELEASE:-stable}"
-          EXTRA_PKG="nvi file iproute2 curl ${EXTRA_PKG}" ;;
-          (*"develop"*) RELEASE="${RELEASE:-sid}"
-          EXTRA_PKG="nmap libssl-dev build-essential pkg-config ${EXTRA_PKG}"
-          EXTRA_PKG="git yq neovim file iproute2 curl ${EXTRA_PKG}" ;;
-          (*) RELEASE="${RELEASE:-stable}" ;; esac
           echo "RELEASE=${RELEASE}"
           echo "EXTRA_PKG=${EXTRA_PKG}"
+          echo "UPSTREAM_REV=${UPSTREAM_REV}"
+          echo "IS_DEFAULT=${IS_DEFAULT}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up multiarch support
@@ -103,8 +188,8 @@ jobs:
       - name: Log in to DockerHub
         uses: docker/login-action@v4
         with:
-          username: ${{secrets.DOCKERHUB_USERNAME}}
-          password: ${{secrets.DOCKERHUB_TOKEN}}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Extract Docker metadata
         id: meta
@@ -112,11 +197,19 @@ jobs:
         with:
           images: lrwx/debian
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{steps.env.outputs.FLAVOUR}}
-            type=raw,value=git-{{commit_date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value={{date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value=${{github.event.inputs.EXTRA_TAG}},enable=${{github.event.inputs.EXTRA_TAG != ''}}
+            type=raw,value=latest,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=stable,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=runtime,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=rtm,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=develop,enable=${{ steps.env.outputs.FLAVOUR == 'develop' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=dev,enable=${{ steps.env.outputs.FLAVOUR == 'develop' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=testing,enable=${{ steps.env.outputs.FLAVOUR == 'develop' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=sid,enable=${{ steps.env.outputs.FLAVOUR == 'sid' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=unstable,enable=${{ steps.env.outputs.FLAVOUR == 'sid' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=baremin,enable=${{ steps.env.outputs.FLAVOUR == 'baremin' }}
+            type=raw,value=${{ steps.env.outputs.FLAVOUR }}-git-{{commit_date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}}
+            type=raw,value=${{ steps.env.outputs.FLAVOUR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}}
+            type=raw,value=${{ inputs.extra_tag || github.event.inputs.EXTRA_TAG }},enable=${{ (inputs.extra_tag || github.event.inputs.EXTRA_TAG) != '' }}
 
       - name: Build and push container image
         uses: docker/build-push-action@v7
@@ -124,15 +217,16 @@ jobs:
           context: .
           file: ./docker.io/lrwx/debian/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{github.event_name != 'pull_request'}}
+          push: ${{ github.event_name != 'pull_request' }}
           provenance: false
-          tags: ${{steps.meta.outputs.tags}}
-          labels: ${{steps.meta.outputs.labels}}
-          annotations: ${{steps.meta.outputs.annotations}}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
           build-args: |
-            RELEASE=${{steps.env.outputs.RELEASE}}
-            TZ=${{steps.env.outputs.TZ}}
-            APT_MIRROR=${{steps.env.outputs.APT_MIRROR}}
-            EXTRA_PKG=${{steps.env.outputs.EXTRA_PKG}}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            RELEASE=${{ steps.env.outputs.RELEASE }}
+            TZ=${{ steps.env.outputs.TZ }}
+            APT_MIRROR=${{ steps.env.outputs.APT_MIRROR }}
+            EXTRA_PKG=${{ steps.env.outputs.EXTRA_PKG }}
+            UPSTREAM_REV=${{ steps.env.outputs.UPSTREAM_REV }}
+          cache-from: type=gha,scope=debian-${{ matrix.flavour }}
+          cache-to: type=gha,mode=max,scope=debian-${{ matrix.flavour }}

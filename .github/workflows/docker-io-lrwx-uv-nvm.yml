@@ -1,8 +1,6 @@
 name: Build and Push UV-NVM
 
 on:
-  schedule:
-    - cron: '0 1 * * *'
   push:
     paths:
       - 'docker.io/lrwx/uv-nvm/**'
@@ -11,10 +9,56 @@ on:
     paths:
       - 'docker.io/lrwx/uv-nvm/**'
       - '.github/workflows/docker-io-lrwx-uv-nvm.yml'
+  workflow_call:
+    inputs:
+      flavour:
+        description: 'UV-NVM flavour (stable, lts, or runtime)'
+        required: false
+        default: 'stable'
+        type: string
+      base_tag:
+        description: 'lrwx/debian base image tag override'
+        required: false
+        default: ''
+        type: string
+      nvm_version:
+        description: 'nvm release tag override'
+        required: false
+        default: ''
+        type: string
+      node_version:
+        description: 'Node.js version override'
+        required: false
+        default: ''
+        type: string
+      uv_version:
+        description: 'uv release version override'
+        required: false
+        default: ''
+        type: string
+      python_version:
+        description: 'CPython version override (ignored when PYTHON_SOURCE=apt)'
+        required: false
+        default: ''
+        type: string
+      extra_tag:
+        description: 'Additional image tag'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
+      FLAVOUR:
+        description: 'UV-NVM flavour'
+        required: false
+        default: 'stable'
+        type: choice
+        options:
+          - 'stable'
+          - 'lts'
+          - 'runtime'
       BASE_TAG:
-        description: 'lrwx/debian base image tag'
+        description: 'lrwx/debian base image tag override'
         required: false
         default: ''
         type: string
@@ -24,16 +68,38 @@ on:
         default: ''
         type: string
 
-concurrency:
-  group: ${{github.workflow}}-${{github.ref}}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
 jobs:
-  build-and-push:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      flavours: ${{ steps.set.outputs.flavours }}
+    steps:
+      - name: Select target flavours
+        id: set
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_call" ]; then
+            FLAVOUR="${{ inputs.flavour || 'stable' }}"
+            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            FLAVOUR="${{ github.event.inputs.FLAVOUR || 'stable' }}"
+            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo 'flavours=["stable","lts","runtime"]' >> "${GITHUB_OUTPUT}"
+          fi
+
+  build-and-push:
+    needs: plan
+    runs-on: ubuntu-latest
+    concurrency:
+      group: uv-nvm-${{ github.ref }}-${{ matrix.flavour }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: ${{ fromJson(needs.plan.outputs.flavours) }}
 
     steps:
       - name: Checkout source code
@@ -48,15 +114,72 @@ jobs:
       - name: Log in to DockerHub
         uses: docker/login-action@v4
         with:
-          username: ${{secrets.DOCKERHUB_USERNAME}}
-          password: ${{secrets.DOCKERHUB_TOKEN}}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Populate default input variables
         id: env
         run: |
           {
-          BASE_TAG="${{github.event.inputs.BASE_TAG||'runtime'}}"
+          RAW_FLAVOUR="${{ matrix.flavour }}"
+          INPUT_BASE_TAG="${{ inputs.base_tag || github.event.inputs.BASE_TAG }}"
+          IS_DEFAULT="false"
+
+          case "${RAW_FLAVOUR}" in
+            stable)
+              FLAVOUR="stable"
+              BASE_TAG="${INPUT_BASE_TAG:-develop}"
+              PYTHON_SOURCE="uv"
+              NODE_CHANNEL="stable"
+              [ -z "${INPUT_BASE_TAG}" ] && IS_DEFAULT="true"
+              ;;
+            lts)
+              FLAVOUR="lts"
+              BASE_TAG="${INPUT_BASE_TAG:-develop}"
+              PYTHON_SOURCE="apt"
+              NODE_CHANNEL="lts"
+              [ -z "${INPUT_BASE_TAG}" ] && IS_DEFAULT="true"
+              ;;
+            runtime|rtm)
+              FLAVOUR="runtime"
+              BASE_TAG="${INPUT_BASE_TAG:-runtime}"
+              PYTHON_SOURCE="uv"
+              NODE_CHANNEL="stable"
+              [ -z "${INPUT_BASE_TAG}" ] && IS_DEFAULT="true"
+              ;;
+            *)
+              echo "ERR: Unknown flavour '${RAW_FLAVOUR}'" >&2
+              exit 1
+              ;;
+          esac
+
+          NODE_VERSION="${{ inputs.node_version }}"
+          if [ -z "${NODE_VERSION}" ]; then
+            if [ "${NODE_CHANNEL}" = "lts" ]; then
+              NODE_VERSION="$(curl -sfL https://nodejs.org/dist/index.json | jq -r '[.[] | select(.lts != false)][0].version // empty' || true)"
+              NODE_VERSION="${NODE_VERSION:---lts}"
+            else
+              NODE_VERSION="$(curl -sfL https://nodejs.org/dist/index.json | jq -r '[.[] | select(.version | test("-") | not)][0].version // empty' || true)"
+              NODE_VERSION="${NODE_VERSION:-node}"
+            fi
+          fi
+
+          NVM_VERSION="${{ inputs.nvm_version }}"
+          UV_VERSION="${{ inputs.uv_version }}"
+          if [ "${PYTHON_SOURCE}" = "apt" ]; then
+            PYTHON_VERSION=""
+          else
+            PYTHON_VERSION="${{ inputs.python_version || 'cpython' }}"
+          fi
+
+          echo "FLAVOUR=${FLAVOUR}"
           echo "BASE_TAG=${BASE_TAG}"
+          echo "IS_DEFAULT=${IS_DEFAULT}"
+          echo "PYTHON_SOURCE=${PYTHON_SOURCE}"
+          echo "NODE_VERSION=${NODE_VERSION}"
+          echo "NVM_VERSION=${NVM_VERSION}"
+          echo "UV_VERSION=${UV_VERSION}"
+          echo "PYTHON_VERSION=${PYTHON_VERSION}"
           echo "TZ=$(docker run --rm lrwx/debian:${BASE_TAG} cat /etc/timezone \
           || echo 'Asia/Shanghai')"
           } >> "${GITHUB_OUTPUT}"
@@ -67,12 +190,14 @@ jobs:
         with:
           images: lrwx/uv-nvm
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{steps.env.outputs.BASE_TAG}}
-            type=raw,value=git-{{commit_date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value={{date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value=${{github.event.inputs.EXTRA_TAG}},enable=${{github.event.inputs.EXTRA_TAG != ''}}
-
+            type=raw,value=latest,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=stable,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=lts,enable=${{ steps.env.outputs.FLAVOUR == 'lts' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=runtime,enable=${{ steps.env.outputs.FLAVOUR == 'runtime' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=rtm,enable=${{ steps.env.outputs.FLAVOUR == 'runtime' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=${{ steps.env.outputs.FLAVOUR }}-git-{{commit_date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}}
+            type=raw,value=${{ steps.env.outputs.FLAVOUR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}}
+            type=raw,value=${{ inputs.extra_tag || github.event.inputs.EXTRA_TAG }},enable=${{ (inputs.extra_tag || github.event.inputs.EXTRA_TAG) != '' }}
 
       - name: Build and push container image
         uses: docker/build-push-action@v7
@@ -80,11 +205,17 @@ jobs:
           context: .
           file: ./docker.io/lrwx/uv-nvm/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{github.event_name != 'pull_request'}}
+          push: ${{ github.event_name != 'pull_request' }}
           provenance: false
-          tags: ${{steps.meta.outputs.tags}}
-          labels: ${{steps.meta.outputs.labels}}
-          annotations: ${{steps.meta.outputs.annotations}}
-          build-args: BASE_TAG=${{steps.env.outputs.BASE_TAG}}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            BASE_TAG=${{ steps.env.outputs.BASE_TAG }}
+            NVM_VERSION=${{ steps.env.outputs.NVM_VERSION }}
+            NODE_VERSION=${{ steps.env.outputs.NODE_VERSION }}
+            PYTHON_SOURCE=${{ steps.env.outputs.PYTHON_SOURCE }}
+            UV_VERSION=${{ steps.env.outputs.UV_VERSION }}
+            PYTHON_VERSION=${{ steps.env.outputs.PYTHON_VERSION }}
+          cache-from: type=gha,scope=uv-nvm-${{ matrix.flavour }}
+          cache-to: type=gha,mode=max,scope=uv-nvm-${{ matrix.flavour }}

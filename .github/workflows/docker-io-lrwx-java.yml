@@ -1,8 +1,6 @@
 name: Build and Push Java
 
 on:
-  schedule:
-    - cron: '0 1 * * *'
   push:
     paths:
       - 'docker.io/lrwx/java/**'
@@ -11,28 +9,60 @@ on:
     paths:
       - 'docker.io/lrwx/java/**'
       - '.github/workflows/docker-io-lrwx-java.yml'
+  workflow_call:
+    inputs:
+      flavour:
+        description: 'Target bundle flavour (jdk or jre)'
+        required: false
+        default: 'jdk'
+        type: string
+      major:
+        description: 'Java Major Version (e.g. 8, 17, 21, or "lts")'
+        required: false
+        default: 'lts'
+        type: string
+      java_modules:
+        description: 'Extra comma-separated Java modules not in JRE'
+        required: false
+        default: ''
+        type: string
+      base_tag:
+        description: 'lrwx/debian base image tag override'
+        required: false
+        default: ''
+        type: string
+      jlink_args:
+        description: 'Additional arguments for jlink'
+        required: false
+        default: ''
+        type: string
+      extra_tag:
+        description: 'Additional image tag'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       MAJOR:
-        description: 'Java Major Version (e.g. 11, 17, or "lts")'
+        description: 'Java Major Version (e.g. 8, 17, 21, or "lts")'
         required: false
         default: 'lts'
         type: string
       FLAVOUR:
         description: 'Target bundle flavour'
         required: false
-        default: 'jre'
+        default: 'jdk'
         type: choice
         options:
-          - 'jre'
           - 'jdk'
+          - 'jre'
       JAVA_MODULES:
         description: 'Extra comma-separated Java modules not in JRE'
         required: false
         default: ''
         type: string
       BASE_TAG:
-        description: 'lrwx/debian base image tag'
+        description: 'lrwx/debian base image tag override'
         required: false
         default: ''
         type: string
@@ -47,16 +77,38 @@ on:
         default: ''
         type: string
 
-concurrency:
-  group: ${{github.workflow}}-${{github.ref}}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
 jobs:
-  build-and-push:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      flavours: ${{ steps.set.outputs.flavours }}
+    steps:
+      - name: Select target flavours
+        id: set
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_call" ]; then
+            FLAVOUR="${{ inputs.flavour || 'jdk' }}"
+            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            FLAVOUR="${{ github.event.inputs.FLAVOUR || 'jdk' }}"
+            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo 'flavours=["jdk","jre"]' >> "${GITHUB_OUTPUT}"
+          fi
+
+  build-and-push:
+    needs: plan
+    runs-on: ubuntu-latest
+    concurrency:
+      group: java-${{ github.ref }}-${{ matrix.flavour }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: ${{ fromJson(needs.plan.outputs.flavours) }}
 
     steps:
       - name: Checkout source code
@@ -71,72 +123,103 @@ jobs:
       - name: Log in to DockerHub
         uses: docker/login-action@v4
         with:
-          username: ${{secrets.DOCKERHUB_USERNAME}}
-          password: ${{secrets.DOCKERHUB_TOKEN}}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Populate default input variables
         id: env
         run: |
           {
-          MAJOR="${{github.event.inputs.MAJOR||'lts'}}"
+          RAW_FLAVOUR="${{ matrix.flavour }}"
+          case "${RAW_FLAVOUR}" in
+            jdk|develop|dev) FLAVOUR="jdk" ;;
+            jre|runtime|rtm) FLAVOUR="jre" ;;
+            *)
+              echo "ERR: Unknown flavour '${RAW_FLAVOUR}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "FLAVOUR=${FLAVOUR}"
+
+          INPUT_MAJOR="${{ inputs.major || github.event.inputs.MAJOR || 'lts' }}"
           URL="https://api.adoptium.net/v3/info/available_releases"
-          if [ "${MAJOR}" = "lts" ] || [ -z "${MAJOR}" ]; then
-            MAJOR=$(curl -sfL "${URL}" | jq -r '.most_recent_lts // empty')
+          LATEST_LTS=$(curl -sfL "${URL}" | jq -r '.most_recent_lts // empty' || true)
+          LATEST_LTS="${LATEST_LTS:-25}"
+
+          if [ "${INPUT_MAJOR}" = "lts" ] || [ -z "${INPUT_MAJOR}" ]; then
+            MAJOR="${LATEST_LTS}"
+            IS_LTS="true"
+          else
+            MAJOR="${INPUT_MAJOR}"
+            IS_LTS="false"
           fi
-          MAJOR="${MAJOR:-21}"
           [ "${MAJOR}" -gt 7 ] || MAJOR=8
           echo "MAJOR=${MAJOR}"
 
-          FLAVOUR=${{github.event.inputs.FLAVOUR||'jre'}}
-          echo "FLAVOUR=${FLAVOUR}"
-
-          _IMG_PFX="eclipse-temurin:${MAJOR}"
-          JAVA_MODULES=$(printf '%s,%s' "${{github.event.inputs.JAVA_MODULES}}" \
-          "$(docker run --rm --net=none ${_IMG_PFX}-jre java --list-modules | \
-          cut -d'@' -f1)" | awk -v all="$(docker run --rm --net=none \
-          ${_IMG_PFX}-jdk java --list-modules | cut -d'@' -f1)" \
-          ' BEGIN {
-              RS = "[,[:space:]]+"
-              n = split(all, a, "\n")
-              for (i = 1; i <= n; i++) if (a[i] != "") valid[a[i]] = 1
-            }
-            NF {
-              if (seen[$0]++) next
-              if ($0 in valid) {
-                out = (out == "" ? "" : out ",") $0
-              } else {
-                print "WARN: " $0 " not provided by JDK (skip)." > "/dev/stderr"
-              }
-            }
-            END { print out }
-          ')
-          if [ -z "${JAVA_MODULES}" ]; then
-            echo "ERR: No valid modules found for JDK ${MAJOR}." >&2
-            exit 1
+          INPUT_MODULES="${{ inputs.java_modules || github.event.inputs.JAVA_MODULES }}"
+          if [ "${MAJOR}" -lt 9 ]; then
+            TEMURIN_TAG="${FLAVOUR}"
+            JAVA_MODULES="java.base"
+          else
+            TEMURIN_TAG="jdk"
+            if [ "${FLAVOUR}" = "jre" ]; then
+              _IMG_PFX="eclipse-temurin:${MAJOR}"
+              JAVA_MODULES=$(printf '%s,%s' "${INPUT_MODULES}" \
+              "$(docker run --rm --net=none ${_IMG_PFX}-jre java --list-modules | \
+              cut -d'@' -f1)" | awk -v all="$(docker run --rm --net=none \
+              ${_IMG_PFX}-jdk java --list-modules | cut -d'@' -f1)" \
+              ' BEGIN {
+                  RS = "[,[:space:]]+"
+                  n = split(all, a, "\n")
+                  for (i = 1; i <= n; i++) if (a[i] != "") valid[a[i]] = 1
+                }
+                NF {
+                  if (seen[$0]++) next
+                  if ($0 in valid) {
+                    out = (out == "" ? "" : out ",") $0
+                  } else {
+                    print "WARN: " $0 " not provided by JDK (skip)." > "/dev/stderr"
+                  }
+                }
+                END { print out }
+              ')
+              if [ -z "${JAVA_MODULES}" ]; then
+                echo "ERR: No valid modules found for JDK ${MAJOR}." >&2
+                exit 1
+              fi
+            else
+              JAVA_MODULES="java.base"
+            fi
           fi
+          echo "TEMURIN_TAG=${TEMURIN_TAG}"
           echo "JAVA_MODULES=${JAVA_MODULES}"
 
-          BASE_TAG="${{github.event.inputs.BASE_TAG}}"
+          INPUT_BASE_TAG="${{ inputs.base_tag || github.event.inputs.BASE_TAG }}"
+          BASE_TAG="${INPUT_BASE_TAG}"
           RUN_USER="java"
+          if [ "${FLAVOUR}" = "jdk" ]; then
+            RUN_USER="root"
+          fi
+          IS_FLOATING="false"
           if [ -z "${BASE_TAG}" ] || [ "${BASE_TAG}" = "null" ]; then
             case "${FLAVOUR}" in
-            ("jdk")  BASE_TAG="develop"; RUN_USER="root" ;;
-            (*) BASE_TAG="runtime" ;; esac
+              jdk) BASE_TAG="dev" ;;
+              *)   BASE_TAG="rtm" ;;
+            esac
+            [ "${IS_LTS}" = "true" ] && IS_FLOATING="true"
           fi
           echo "BASE_TAG=${BASE_TAG}"
           echo "RUN_USER=${RUN_USER}"
+          echo "IS_FLOATING=${IS_FLOATING}"
 
-          JLINK_ARGS="${{github.event.inputs.JLINK_ARGS||''}}"
-          if [ -z "${JLINK_ARGS}" ]; then JLINK_ARGS="--compress 2"
-          JLINK_ARGS="${JLINK_ARGS} --strip-debug"
-          JLINK_ARGS="${JLINK_ARGS} --no-man-pages"
-          JLINK_ARGS="${JLINK_ARGS} --no-header-files"
+          JLINK_ARGS="${{ inputs.jlink_args || github.event.inputs.JLINK_ARGS || '' }}"
+          if [ -z "${JLINK_ARGS}" ]; then
+            JLINK_ARGS="--compress 2 --strip-debug --no-man-pages --no-header-files"
           fi
           echo "JLINK_ARGS=${JLINK_ARGS}"
 
           echo "TZ=$(docker run --rm lrwx/debian:${BASE_TAG} cat /etc/timezone \
           || echo 'Asia/Shanghai')"
-
           } >> "${GITHUB_OUTPUT}"
 
       - name: Extract Docker metadata
@@ -145,13 +228,26 @@ jobs:
         with:
           images: lrwx/java
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{steps.env.outputs.FLAVOUR}}
-            type=raw,value=${{steps.env.outputs.FLAVOUR}}-${{steps.env.outputs.MAJOR}}
-            type=raw,value=git-{{commit_date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value={{date 'YYYYMMDDHHmmss' tz='${{steps.env.outputs.TZ}}'}}
-            type=raw,value=${{github.event.inputs.EXTRA_TAG}},enable=${{github.event.inputs.EXTRA_TAG != ''}}
-
+            type=raw,value=latest,enable=${{ steps.env.outputs.FLAVOUR == 'jdk' && steps.env.outputs.IS_FLOATING == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=jdk,enable=${{ steps.env.outputs.FLAVOUR == 'jdk' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=develop,enable=${{ steps.env.outputs.FLAVOUR == 'jdk' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=dev,enable=${{ steps.env.outputs.FLAVOUR == 'jdk' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=jdk-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jdk' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=dev-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jdk' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=jdk-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jdk' }}
+            type=raw,value=dev-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jdk' }}
+            type=raw,value=jdk-${{ steps.env.outputs.MAJOR }}-git-{{commit_date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jdk' }}
+            type=raw,value=jdk-${{ steps.env.outputs.MAJOR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jdk' }}
+            type=raw,value=jre,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=runtime,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=rtm,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=jre-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=rtm-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=jre-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
+            type=raw,value=rtm-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
+            type=raw,value=jre-${{ steps.env.outputs.MAJOR }}-git-{{commit_date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
+            type=raw,value=jre-${{ steps.env.outputs.MAJOR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
+            type=raw,value=${{ inputs.extra_tag || github.event.inputs.EXTRA_TAG }},enable=${{ (inputs.extra_tag || github.event.inputs.EXTRA_TAG) != '' }}
 
       - name: Build and push container image
         uses: docker/build-push-action@v7
@@ -159,17 +255,18 @@ jobs:
           context: .
           file: ./docker.io/lrwx/java/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{github.event_name != 'pull_request'}}
+          push: ${{ github.event_name != 'pull_request' }}
           provenance: false
-          tags: ${{steps.meta.outputs.tags}}
-          labels: ${{steps.meta.outputs.labels}}
-          annotations: ${{steps.meta.outputs.annotations}}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
           build-args: |
-            BASE_TAG=${{steps.env.outputs.BASE_TAG}}
-            MAJOR=${{steps.env.outputs.MAJOR}}
-            FLAVOUR=${{steps.env.outputs.FLAVOUR}}
-            JAVA_MODULES=${{steps.env.outputs.JAVA_MODULES}}
-            RUN_USER=${{steps.env.outputs.RUN_USER}}
-            JLINK_ARGS=${{steps.env.outputs.JLINK_ARGS}}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            BASE_TAG=${{ steps.env.outputs.BASE_TAG }}
+            MAJOR=${{ steps.env.outputs.MAJOR }}
+            TEMURIN_TAG=${{ steps.env.outputs.TEMURIN_TAG }}
+            FLAVOUR=${{ steps.env.outputs.FLAVOUR }}
+            JAVA_MODULES=${{ steps.env.outputs.JAVA_MODULES }}
+            RUN_USER=${{ steps.env.outputs.RUN_USER }}
+            JLINK_ARGS=${{ steps.env.outputs.JLINK_ARGS }}
+          cache-from: type=gha,scope=java-${{ matrix.flavour }}-${{ steps.env.outputs.MAJOR }}
+          cache-to: type=gha,mode=max,scope=java-${{ matrix.flavour }}-${{ steps.env.outputs.MAJOR }}
