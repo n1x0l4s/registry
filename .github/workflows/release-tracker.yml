@@ -1,0 +1,452 @@
+name: Track Upstream Releases
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild all image flavours'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-tracker
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      curr_json: ${{ steps.resolve.outputs.curr_json }}
+      deb_stable_rev: ${{ steps.resolve.outputs.deb_stable_rev }}
+      deb_develop_rev: ${{ steps.resolve.outputs.deb_develop_rev }}
+      deb_sid_rev: ${{ steps.resolve.outputs.deb_sid_rev }}
+      java_major: ${{ steps.resolve.outputs.java_major }}
+      nvm_version: ${{ steps.resolve.outputs.nvm_version }}
+      node_stable: ${{ steps.resolve.outputs.node_stable }}
+      node_lts: ${{ steps.resolve.outputs.node_lts }}
+      uv_version: ${{ steps.resolve.outputs.uv_version }}
+      python_stable: ${{ steps.resolve.outputs.python_stable }}
+      tccli_version: ${{ steps.resolve.outputs.tccli_version }}
+      build_debian_stable: ${{ steps.resolve.outputs.build_debian_stable }}
+      build_debian_develop: ${{ steps.resolve.outputs.build_debian_develop }}
+      build_debian_sid: ${{ steps.resolve.outputs.build_debian_sid }}
+      build_java_jdk: ${{ steps.resolve.outputs.build_java_jdk }}
+      build_java_jre: ${{ steps.resolve.outputs.build_java_jre }}
+      build_uv_nvm_stable: ${{ steps.resolve.outputs.build_uv_nvm_stable }}
+      build_uv_nvm_lts: ${{ steps.resolve.outputs.build_uv_nvm_lts }}
+      build_uv_nvm_runtime: ${{ steps.resolve.outputs.build_uv_nvm_runtime }}
+      build_tccli: ${{ steps.resolve.outputs.build_tccli }}
+      any_build: ${{ steps.resolve.outputs.any_build }}
+    steps:
+      - name: Keep scheduled workflows active
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow list --all --json id --jq '.[].id' | while read -r id; do
+            [ -n "${id}" ] && gh workflow enable "${id}" || true
+          done
+
+      - name: Download previous versions.json from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release download versions -p versions.json -O prev.json 2>/dev/null && jq -e 'type == "object"' prev.json >/dev/null 2>&1; then
+            echo "Loaded previous versions.json"
+          else
+            echo '{}' > prev.json
+            echo "No previous versions.json found; starting fresh"
+          fi
+
+      - name: Resolve upstream versions and diff against previous state
+        id: resolve
+        env:
+          FORCE_REBUILD: ${{ github.event.inputs.force == 'true' || inputs.force == true }}
+        run: |
+          set -euo pipefail
+
+          dockerhub_digest() {
+            local repo="$1" tag="$2" d
+            d="$(curl -sfL "https://hub.docker.com/v2/repositories/${repo}/tags/${tag}" | jq -r '.digest // empty')"
+            if [ -z "${d}" ]; then
+              echo "ERR: Failed to resolve Docker Hub digest for ${repo}:${tag}" >&2
+              exit 1
+            fi
+            printf '%s' "${d}"
+          }
+
+          apt_hash() {
+            local lines="" url chunk
+            for url in "$@"; do
+              chunk="$(curl -sfL "${url}" | awk '/^SHA256:/{flag=1;next} /^[A-Za-z0-9-]+:/{flag=0} flag && /main\/binary-(amd64|arm64)\/Packages\.xz$/{print $1 " " $3}')"
+              if [ -z "${chunk}" ]; then
+                echo "ERR: Failed to extract Packages.xz SHA256 lines from ${url}" >&2
+                exit 1
+              fi
+              lines="${lines}${url} ${chunk}"$'\n'
+            done
+            printf '%s' "${lines}" | LC_ALL=C sort | sha256sum | cut -d' ' -f1
+          }
+
+          github_latest_tag() {
+            local repo="$1" tag
+            tag="$(basename "$(curl -LsSo /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest")")"
+            if [ -z "${tag}" ] || [ "${tag}" = "latest" ]; then
+              echo "ERR: Failed to resolve latest release tag for ${repo}" >&2
+              exit 1
+            fi
+            printf '%s' "${tag}"
+          }
+
+          DEB_STABLE_DIGEST="$(dockerhub_digest library/debian stable-backports)"
+          DEB_STABLE_APT="$(apt_hash \
+            https://deb.debian.org/debian/dists/stable/InRelease \
+            https://deb.debian.org/debian/dists/stable-updates/InRelease \
+            https://deb.debian.org/debian/dists/stable-backports/InRelease \
+            https://deb.debian.org/debian-security/dists/stable-security/InRelease)"
+          DEB_STABLE_JSON="$(jq -cn --arg img "${DEB_STABLE_DIGEST}" --arg apt "${DEB_STABLE_APT}" '{image_digest: $img, apt_hash: $apt}')"
+          DEB_STABLE_REV="$(printf '%s' "${DEB_STABLE_JSON}" | sha256sum | cut -c1-12)"
+
+          DEB_DEVELOP_DIGEST="$(dockerhub_digest library/debian testing-backports)"
+          DEB_DEVELOP_APT="$(apt_hash \
+            https://deb.debian.org/debian/dists/testing/InRelease \
+            https://deb.debian.org/debian/dists/testing-updates/InRelease \
+            https://deb.debian.org/debian/dists/testing-backports/InRelease \
+            https://deb.debian.org/debian-security/dists/testing-security/InRelease)"
+          DEB_DEVELOP_JSON="$(jq -cn --arg img "${DEB_DEVELOP_DIGEST}" --arg apt "${DEB_DEVELOP_APT}" '{image_digest: $img, apt_hash: $apt}')"
+          DEB_DEVELOP_REV="$(printf '%s' "${DEB_DEVELOP_JSON}" | sha256sum | cut -c1-12)"
+
+          DEB_SID_DIGEST="$(dockerhub_digest library/debian unstable)"
+          DEB_SID_APT="$(apt_hash https://deb.debian.org/debian/dists/unstable/InRelease)"
+          DEB_SID_JSON="$(jq -cn --arg img "${DEB_SID_DIGEST}" --arg apt "${DEB_SID_APT}" '{image_digest: $img, apt_hash: $apt}')"
+          DEB_SID_REV="$(printf '%s' "${DEB_SID_JSON}" | sha256sum | cut -c1-12)"
+
+          JAVA_MAJOR="$(curl -sfL https://api.adoptium.net/v3/info/available_releases | jq -r '.most_recent_lts // empty')"
+          [ -n "${JAVA_MAJOR}" ] || { echo "ERR: Failed to resolve Adoptium LTS major" >&2; exit 1; }
+          TEMURIN_DIGEST="$(dockerhub_digest library/eclipse-temurin "${JAVA_MAJOR}-jdk")"
+
+          NVM_VERSION="$(github_latest_tag nvm-sh/nvm)"
+          NODE_INDEX="$(curl -sfL https://nodejs.org/dist/index.json)"
+          NODE_STABLE="$(printf '%s' "${NODE_INDEX}" | jq -r '[.[] | select(.version | test("-") | not)][0].version // empty')"
+          NODE_LTS="$(printf '%s' "${NODE_INDEX}" | jq -r '[.[] | select(.lts != false)][0].version // empty')"
+          [ -n "${NODE_STABLE}" ] && [ -n "${NODE_LTS}" ] || { echo "ERR: Failed to resolve Node.js versions" >&2; exit 1; }
+
+          UV_VERSION="$(github_latest_tag astral-sh/uv)"
+          curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh >/dev/null
+          export PATH="${HOME}/.local/bin:${PATH}"
+          PYTHON_STABLE="$(uv python list --only-downloads --output-format json | jq -r '[.[] | select(.implementation == "cpython" and .variant == "default" and (.version | test("[a-zA-Z]") | not))] | sort_by(.version | split(".") | map(tonumber)) | last | .version // empty')"
+          [ -n "${PYTHON_STABLE}" ] || { echo "ERR: Failed to resolve latest stable CPython version" >&2; exit 1; }
+
+          UV_NVM_RUNTIME_JSON="$(jq -cn --arg nvm "${NVM_VERSION}" --arg node "${NODE_STABLE}" --arg uv "${UV_VERSION}" --arg py "${PYTHON_STABLE}" --arg base "${DEB_STABLE_REV}" '{nvm: $nvm, node: $node, uv: $uv, python: $py, base: $base}')"
+          UV_NVM_RUNTIME_REV="$(printf '%s' "${UV_NVM_RUNTIME_JSON}" | sha256sum | cut -c1-12)"
+
+          TCCLI_VERSION="$(curl -sfL https://pypi.org/pypi/tccli/json | jq -r '.info.version // empty')"
+          [ -n "${TCCLI_VERSION}" ] || { echo "ERR: Failed to resolve tccli version" >&2; exit 1; }
+
+          jq -n \
+            --argjson deb_stable "${DEB_STABLE_JSON}" \
+            --argjson deb_develop "${DEB_DEVELOP_JSON}" \
+            --argjson deb_sid "${DEB_SID_JSON}" \
+            --arg java_major "${JAVA_MAJOR}" \
+            --arg temurin_digest "${TEMURIN_DIGEST}" \
+            --arg deb_stable_rev "${DEB_STABLE_REV}" \
+            --arg deb_develop_rev "${DEB_DEVELOP_REV}" \
+            --arg nvm "${NVM_VERSION}" \
+            --arg node_stable "${NODE_STABLE}" \
+            --arg node_lts "${NODE_LTS}" \
+            --arg uv "${UV_VERSION}" \
+            --arg py_stable "${PYTHON_STABLE}" \
+            --argjson uv_nvm_runtime "${UV_NVM_RUNTIME_JSON}" \
+            --arg tccli_ver "${TCCLI_VERSION}" \
+            --arg uv_nvm_runtime_rev "${UV_NVM_RUNTIME_REV}" \
+            '{
+              debian: {
+                stable: $deb_stable,
+                develop: $deb_develop,
+                sid: $deb_sid
+              },
+              java: {
+                jdk: { major: $java_major, temurin_digest: $temurin_digest, base: $deb_develop_rev },
+                jre: { major: $java_major, temurin_digest: $temurin_digest, base: $deb_stable_rev }
+              },
+              uv_nvm: {
+                stable: { nvm: $nvm, node: $node_stable, uv: $uv, python: $py_stable, base: $deb_develop_rev },
+                lts: { nvm: $nvm, node: $node_lts, uv: $uv, python: "apt", base: $deb_develop_rev },
+                runtime: $uv_nvm_runtime
+              },
+              tccli: {
+                version: $tccli_ver,
+                base: $uv_nvm_runtime_rev
+              }
+            }' > curr.json
+
+          echo "=== Current resolved versions ==="
+          cat curr.json
+
+          changed() {
+            local path="$1" prev curr
+            if [ "${FORCE_REBUILD}" = "true" ]; then
+              echo "true"
+              return
+            fi
+            prev="$(jq -c "${path} // null" prev.json)"
+            curr="$(jq -c "${path}" curr.json)"
+            if [ "${prev}" != "${curr}" ]; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          B_DEB_STABLE="$(changed '.debian.stable')"
+          B_DEB_DEVELOP="$(changed '.debian.develop')"
+          B_DEB_SID="$(changed '.debian.sid')"
+          B_JAVA_JDK="$(changed '.java.jdk')"
+          B_JAVA_JRE="$(changed '.java.jre')"
+          B_UV_STABLE="$(changed '.uv_nvm.stable')"
+          B_UV_LTS="$(changed '.uv_nvm.lts')"
+          B_UV_RUNTIME="$(changed '.uv_nvm.runtime')"
+          B_TCCLI="$(changed '.tccli')"
+
+          # Propagate upstream rebuilds down the DAG
+          if [ "${B_DEB_DEVELOP}" = "true" ]; then
+            B_JAVA_JDK="true"
+            B_UV_STABLE="true"
+            B_UV_LTS="true"
+          fi
+          if [ "${B_DEB_STABLE}" = "true" ]; then
+            B_JAVA_JRE="true"
+            B_UV_RUNTIME="true"
+          fi
+          if [ "${B_UV_RUNTIME}" = "true" ]; then
+            B_TCCLI="true"
+          fi
+
+          ANY="false"
+          for v in "${B_DEB_STABLE}" "${B_DEB_DEVELOP}" "${B_DEB_SID}" \
+                   "${B_JAVA_JDK}" "${B_JAVA_JRE}" \
+                   "${B_UV_STABLE}" "${B_UV_LTS}" "${B_UV_RUNTIME}" \
+                   "${B_TCCLI}"; do
+            if [ "${v}" = "true" ]; then ANY="true"; break; fi
+          done
+
+          {
+            echo "curr_json=$(jq -c . curr.json)"
+            echo "deb_stable_rev=${DEB_STABLE_REV}"
+            echo "deb_develop_rev=${DEB_DEVELOP_REV}"
+            echo "deb_sid_rev=${DEB_SID_REV}"
+            echo "java_major=${JAVA_MAJOR}"
+            echo "nvm_version=${NVM_VERSION}"
+            echo "node_stable=${NODE_STABLE}"
+            echo "node_lts=${NODE_LTS}"
+            echo "uv_version=${UV_VERSION}"
+            echo "python_stable=${PYTHON_STABLE}"
+            echo "tccli_version=${TCCLI_VERSION}"
+            echo "build_debian_stable=${B_DEB_STABLE}"
+            echo "build_debian_develop=${B_DEB_DEVELOP}"
+            echo "build_debian_sid=${B_DEB_SID}"
+            echo "build_java_jdk=${B_JAVA_JDK}"
+            echo "build_java_jre=${B_JAVA_JRE}"
+            echo "build_uv_nvm_stable=${B_UV_STABLE}"
+            echo "build_uv_nvm_lts=${B_UV_LTS}"
+            echo "build_uv_nvm_runtime=${B_UV_RUNTIME}"
+            echo "build_tccli=${B_TCCLI}"
+            echo "any_build=${ANY}"
+          } >> "${GITHUB_OUTPUT}"
+
+  debian_stable:
+    needs: check
+    if: needs.check.outputs.build_debian_stable == 'true'
+    uses: ./.github/workflows/docker-io-lrwx-debian.yml
+    with:
+      flavour: stable
+      upstream_rev: ${{ needs.check.outputs.deb_stable_rev }}
+    secrets: inherit
+
+  debian_develop:
+    needs: check
+    if: needs.check.outputs.build_debian_develop == 'true'
+    uses: ./.github/workflows/docker-io-lrwx-debian.yml
+    with:
+      flavour: develop
+      upstream_rev: ${{ needs.check.outputs.deb_develop_rev }}
+    secrets: inherit
+
+  debian_sid:
+    needs: check
+    if: needs.check.outputs.build_debian_sid == 'true'
+    uses: ./.github/workflows/docker-io-lrwx-debian.yml
+    with:
+      flavour: sid
+      upstream_rev: ${{ needs.check.outputs.deb_sid_rev }}
+    secrets: inherit
+
+  java_jdk:
+    needs: [check, debian_develop]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build_java_jdk == 'true' && (needs.debian_develop.result == 'success' || needs.debian_develop.result == 'skipped')
+    uses: ./.github/workflows/docker-io-lrwx-java.yml
+    with:
+      flavour: jdk
+      major: ${{ needs.check.outputs.java_major }}
+    secrets: inherit
+
+  java_jre:
+    needs: [check, debian_stable]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build_java_jre == 'true' && (needs.debian_stable.result == 'success' || needs.debian_stable.result == 'skipped')
+    uses: ./.github/workflows/docker-io-lrwx-java.yml
+    with:
+      flavour: jre
+      major: ${{ needs.check.outputs.java_major }}
+    secrets: inherit
+
+  uv_nvm_stable:
+    needs: [check, debian_develop]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build_uv_nvm_stable == 'true' && (needs.debian_develop.result == 'success' || needs.debian_develop.result == 'skipped')
+    uses: ./.github/workflows/docker-io-lrwx-uv-nvm.yml
+    with:
+      flavour: stable
+      nvm_version: ${{ needs.check.outputs.nvm_version }}
+      node_version: ${{ needs.check.outputs.node_stable }}
+      uv_version: ${{ needs.check.outputs.uv_version }}
+      python_version: ${{ needs.check.outputs.python_stable }}
+    secrets: inherit
+
+  uv_nvm_lts:
+    needs: [check, debian_develop]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build_uv_nvm_lts == 'true' && (needs.debian_develop.result == 'success' || needs.debian_develop.result == 'skipped')
+    uses: ./.github/workflows/docker-io-lrwx-uv-nvm.yml
+    with:
+      flavour: lts
+      nvm_version: ${{ needs.check.outputs.nvm_version }}
+      node_version: ${{ needs.check.outputs.node_lts }}
+      uv_version: ${{ needs.check.outputs.uv_version }}
+    secrets: inherit
+
+  uv_nvm_runtime:
+    needs: [check, debian_stable]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build_uv_nvm_runtime == 'true' && (needs.debian_stable.result == 'success' || needs.debian_stable.result == 'skipped')
+    uses: ./.github/workflows/docker-io-lrwx-uv-nvm.yml
+    with:
+      flavour: runtime
+      nvm_version: ${{ needs.check.outputs.nvm_version }}
+      node_version: ${{ needs.check.outputs.node_stable }}
+      uv_version: ${{ needs.check.outputs.uv_version }}
+      python_version: ${{ needs.check.outputs.python_stable }}
+    secrets: inherit
+
+  tccli:
+    needs: [check, uv_nvm_runtime]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build_tccli == 'true' && (needs.uv_nvm_runtime.result == 'success' || needs.uv_nvm_runtime.result == 'skipped')
+    uses: ./.github/workflows/docker-io-lrwx-tccli.yml
+    with:
+      base_tag: runtime
+      tccli_version: ${{ needs.check.outputs.tccli_version }}
+      uacme_rev: ${{ needs.check.outputs.deb_stable_rev }}
+    secrets: inherit
+
+  update_release:
+    needs:
+      - check
+      - debian_stable
+      - debian_develop
+      - debian_sid
+      - java_jdk
+      - java_jre
+      - uv_nvm_stable
+      - uv_nvm_lts
+      - uv_nvm_runtime
+      - tccli
+    if: always() && needs.check.result == 'success' && needs.check.outputs.any_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update rolling versions GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURR_JSON: ${{ needs.check.outputs.curr_json }}
+          RES_DEB_STABLE: ${{ needs.debian_stable.result }}
+          RES_DEB_DEVELOP: ${{ needs.debian_develop.result }}
+          RES_DEB_SID: ${{ needs.debian_sid.result }}
+          RES_JAVA_JDK: ${{ needs.java_jdk.result }}
+          RES_JAVA_JRE: ${{ needs.java_jre.result }}
+          RES_UV_STABLE: ${{ needs.uv_nvm_stable.result }}
+          RES_UV_LTS: ${{ needs.uv_nvm_lts.result }}
+          RES_UV_RUNTIME: ${{ needs.uv_nvm_runtime.result }}
+          RES_TCCLI: ${{ needs.tccli.result }}
+        run: |
+          set -euo pipefail
+
+          if gh release download versions -p versions.json -O prev.json 2>/dev/null && jq -e 'type == "object"' prev.json >/dev/null 2>&1; then
+            cp prev.json versions.json
+          else
+            echo '{}' > versions.json
+          fi
+          printf '%s' "${CURR_JSON}" > curr.json
+
+          ANY_SUCCESS="false"
+          ANY_FAILED="false"
+
+          merge_if_ok() {
+            local path="$1" res="$2"
+            case "${res}" in
+              success)
+                jq --argjson val "$(jq -c "${path}" curr.json)" "${path} = \$val" versions.json > versions.tmp && mv versions.tmp versions.json
+                ANY_SUCCESS="true"
+                ;;
+              failure|cancelled)
+                ANY_FAILED="true"
+                ;;
+            esac
+          }
+
+          merge_if_ok '.debian.stable' "${RES_DEB_STABLE}"
+          merge_if_ok '.debian.develop' "${RES_DEB_DEVELOP}"
+          merge_if_ok '.debian.sid' "${RES_DEB_SID}"
+          merge_if_ok '.java.jdk' "${RES_JAVA_JDK}"
+          merge_if_ok '.java.jre' "${RES_JAVA_JRE}"
+          merge_if_ok '.uv_nvm.stable' "${RES_UV_STABLE}"
+          merge_if_ok '.uv_nvm.lts' "${RES_UV_LTS}"
+          merge_if_ok '.uv_nvm.runtime' "${RES_UV_RUNTIME}"
+          merge_if_ok '.tccli' "${RES_TCCLI}"
+
+          if [ "${ANY_SUCCESS}" = "true" ]; then
+            {
+              echo "Last updated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+              echo ""
+              echo "| Image | Flavour | Tracked Versions |"
+              echo "| --- | --- | --- |"
+              jq -r '
+                [
+                  ["lrwx/debian", "stable (latest/rtm)", (.debian.stable // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
+                  ["lrwx/debian", "develop (dev/testing)", (.debian.develop // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
+                  ["lrwx/debian", "sid (unstable)", (.debian.sid // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
+                  ["lrwx/java", "jdk (latest/dev)", (.java.jdk // {} | "java=" + (.major // "-") + ", temurin=" + ((.temurin_digest // "-") | .[0:19]) + ", base=" + (.base // "-"))],
+                  ["lrwx/java", "jre (rtm)", (.java.jre // {} | "java=" + (.major // "-") + ", temurin=" + ((.temurin_digest // "-") | .[0:19]) + ", base=" + (.base // "-"))],
+                  ["lrwx/uv-nvm", "stable (latest)", (.uv_nvm.stable // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
+                  ["lrwx/uv-nvm", "lts", (.uv_nvm.lts // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
+                  ["lrwx/uv-nvm", "runtime (rtm)", (.uv_nvm.runtime // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
+                  ["lrwx/tccli", "latest", (.tccli // {} | "tccli=" + (.version // "-") + ", base=" + (.base // "-"))]
+                ] | .[] | "| `\(.[0])` | `\(.[1])` | `\(.[2])` |"
+              ' versions.json
+            } > notes.md
+
+            if gh release view versions >/dev/null 2>&1; then
+              gh release upload versions versions.json --clobber
+              gh release edit versions --title "Tracked Image Versions" --notes-file notes.md
+            else
+              gh release create versions versions.json --title "Tracked Image Versions" --notes-file notes.md --target "${GITHUB_REF_NAME}"
+            fi
+          fi
+
+          if [ "${ANY_FAILED}" = "true" ]; then
+            echo "ERR: One or more image builds failed (successful entries were saved)." >&2
+            exit 1
+          fi

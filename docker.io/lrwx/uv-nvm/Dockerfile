@@ -1,4 +1,4 @@
-ARG BASE_TAG="runtime"
+ARG BASE_TAG="develop"
 FROM lrwx/debian:${BASE_TAG}
 
 ENV NVM_DIR=/opt/nvm
@@ -18,6 +18,7 @@ if [ -n "\${BASH_VERSION:-}" ] && [ -s "${NVM_DIR}/bash_completion" ]; then . "$
 EOF
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG NVM_VERSION="" NODE_VERSION="node"
 RUN <<-EOF
 set -eu
 apt-get update
@@ -25,20 +26,42 @@ apt-get install libatomic1
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 mkdir -p "${NVM_DIR}"
-NVM_TAG="$(basename "$(curl -LsSo /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)")"
+NVM_TAG="${NVM_VERSION}"
+if [ -z "${NVM_TAG}" ]; then
+    NVM_TAG="$(basename "$(curl -LsSo /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)")"
+fi
 [ -n "${NVM_TAG}" ] && [ "${NVM_TAG}" != "latest" ]
 curl -LsSf "https://github.com/nvm-sh/nvm/archive/refs/tags/${NVM_TAG}.tar.gz" | tar -xz --strip-components=1 -C "${NVM_DIR}"
-bash -c '
+NODE_VERSION="${NODE_VERSION}" bash -c '
 . "${NVM_DIR}/nvm.sh"
-nvm install --latest-npm --no-progress --default node || exit 1
+nvm install --latest-npm --no-progress --default "${NODE_VERSION}" || exit 1
 set -eu
 ln -sfn "$(dirname "$(dirname "$(command -v node)")")" "${NVM_DIR}/current"
 npm install --global --allow-scripts=pnpm,yarn pnpm yarn
 '
 EOF
 
+ARG PYTHON_SOURCE="uv" UV_VERSION="" PYTHON_VERSION="cpython"
 RUN <<-EOF
 set -eu
-curl -LsSf "https://astral.sh/uv/install.sh" | bash
-uv python install --upgrade --no-progress --default cpython
+if [ -n "${UV_VERSION}" ]; then
+    curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | bash
+else
+    curl -LsSf "https://astral.sh/uv/install.sh" | bash
+fi
+if [ "${PYTHON_SOURCE}" = "apt" ]; then
+    apt-get update
+    apt-get install python3
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+    mkdir -p /etc/uv
+    printf 'python-preference = "only-system"\n' > /etc/uv/uv.toml
+else
+    if [ -n "${PYTHON_VERSION}" ] && [ "${PYTHON_VERSION}" != "cpython" ]; then
+        uv python install --no-progress --default "cpython@${PYTHON_VERSION}"
+    else
+        uv python install --upgrade --no-progress --default cpython
+    fi
+    uv cache clean
+fi
 EOF
