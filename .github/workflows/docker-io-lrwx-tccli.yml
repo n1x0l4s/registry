@@ -2,7 +2,7 @@ name: Build and Push TCCLI
 
 on:
   schedule:
-    - cron: '0 1 * * *'
+    - cron: '0 2 * * *'
   push:
     paths:
       - 'docker.io/lrwx/tccli/**'
@@ -55,7 +55,8 @@ jobs:
         id: env
         run: |
           {
-          echo "BASE_TAG=${{github.event.inputs.BASE_TAG||'runtime'}}"
+          BASE_TAG="${{github.event.inputs.BASE_TAG||'runtime'}}"
+          echo "BASE_TAG=${BASE_TAG}"
           echo "TZ=$(docker run --rm lrwx/debian:${BASE_TAG} cat /etc/timezone \
           || echo 'Asia/Shanghai')"
           } >> "${GITHUB_OUTPUT}"

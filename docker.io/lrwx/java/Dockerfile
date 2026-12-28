@@ -1,16 +1,16 @@
-ARG BASE_TAG="latest" JAVA_MAJOR="21"
+ARG BASE_TAG="latest" MAJOR="21"
 # Stage 1: Builder stage using official Eclipse Temurin JDK image
-FROM eclipse-temurin:${JAVA_MAJOR}-jdk AS builder
+FROM eclipse-temurin:${MAJOR}-jdk AS builder
 
 ARG JLINK_ARGS="--strip-debug --no-man-pages --no-header-files --compress 2"
-ARG JAVA_FLAVOUR JAVA_MODULES
+ARG FLAVOUR="jre" JAVA_MODULES="java.base"
 RUN <<-EOF
 set -eu
-if [ "${JAVA_FLAVOUR}" = "jdk" ]; then
-    echo "JAVA_FLAVOUR=jdk: Copying unstripped full JDK..."
+if [ "${FLAVOUR}" = "jdk" ]; then
+    echo "FLAVOUR=jdk: Copying unstripped full JDK..."
     cp -a "${JAVA_HOME}" /opt/java/home
 else
-    echo "JAVA_FLAVOUR=jre: Building custom minimal JRE via jlink..."
+    echo "FLAVOUR=jre: Building custom minimal JRE via jlink..."
     ${JAVA_HOME}/bin/jlink --add-modules "${JAVA_MODULES}" ${JLINK_ARGS} --output /opt/java/home
 fi
 EOF
@@ -23,7 +23,7 @@ COPY --from=builder /opt/java/home /opt/java/home
 ENV JAVA_HOME="/opt/java/home"
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
-ARG RUN_USER
+ARG RUN_USER="java"
 RUN <<-EOF
 set -eu
 if [ "${RUN_USER}" != "root" ]; then
