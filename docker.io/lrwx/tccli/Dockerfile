@@ -1,27 +1,27 @@
 ARG BASE_TAG="runtime"
 FROM lrwx/uv-nvm:${BASE_TAG}
 
-COPY <<-EOF /usr/local/bin/tccli
-#!/usr/bin/env sh
-exec uvx tccli $@
-EOF
-RUN uv pip install --system tccli && chmod a+x /usr/local/bin/tccli
+RUN uv tool install --no-cache tccli
 VOLUME [ "/root/.tccli" ]
 
+ARG DEBIAN_FRONTEND=noninteractive
 ENV UACME_VERBOSE="2" UACME_TYPE="dns-01"
 RUN <<-EOF
 set -eu
 . /etc/os-release
-if [ "${VERSION_CODENAME}"]; then
-    apt-get install uacme
+apt-get update
+if [ -n "${VERSION_CODENAME:-}" ] && apt-cache policy uacme | grep -q "${VERSION_CODENAME}-backports"; then
+    apt-get install -t "${VERSION_CODENAME}-backports" uacme jq
 else
-    apt-get install -t "${VERSION_CODENAME}-backports" uacme
+    apt-get install uacme jq
 fi
+apt-get clean
+rm -rf /var/lib/apt/lists/*
 EOF
 VOLUME [ "/etc/ssl/uacme" ]
 
-COPY <<EOF /usr/local/bin/uacme-hook.sh
-#!/usr/bin/env sh
+COPY <<'EOF' /usr/local/bin/uacme-hook.sh
+#!/usr/bin/env bash
 
 extract_record_info() {
     local domain="$1"
@@ -134,13 +134,13 @@ case "$1" in
     "begin")
         case "$2" in
             "dns-01")
-                local ident="$3"
-                local token="$4"
-                local auth="$5"
-                local domain="_acme-challenge.$ident"
+                ident="$3"
+                token="$4"
+                auth="$5"
+                domain="_acme-challenge.$ident"
 
                 ensure_record "$domain" "$auth"
-                return $?
+                exit $?
                 ;;
             *)
                 echo "Unsupported record type: $2" >&2
@@ -152,13 +152,13 @@ case "$1" in
     "done"|"failed")
         case "$2" in
             "dns-01")
-                local ident="$3"
-                local token="$4"
-                local auth="$5"
-                local domain="_acme-challenge.$ident"
+                ident="$3"
+                token="$4"
+                auth="$5"
+                domain="_acme-challenge.$ident"
 
                 delete_record "$domain"
-                return $?
+                exit $?
                 ;;
             *)
                 echo "Unsupported record type: $2" >&2

@@ -8,22 +8,33 @@ ENV UV_NO_MODIFY_PATH=1 UV_PYTHON_INSTALL_BIN=1 \
     UV_TOOL_BIN_DIR="${UV_INSTALL_DIR}/bin" \
     UV_PYTHON_INSTALL_DIR="${UV_INSTALL_DIR}/python" \
     UV_PYTHON_BIN_DIR="${UV_INSTALL_DIR}/bin"
-ENV PATH="${UV_TOOL_BIN_DIR}:${UV_INSTALL_DIR}:${PATH}"
+ENV PATH="${NVM_DIR}/current/bin:${UV_TOOL_BIN_DIR}:${UV_INSTALL_DIR}:${PATH}"
 
 COPY <<-EOF /etc/profile.d/nvm.sh
 {
 if [ -s "${NVM_DIR}/nvm.sh" ]; then . "${NVM_DIR}/nvm.sh"; fi
-if [ -s "${NVM_DIR}/bash_completion" ]; then . "${NVM_DIR}/bash_completion"; fi
+if [ -n "\${BASH_VERSION:-}" ] && [ -s "${NVM_DIR}/bash_completion" ]; then . "${NVM_DIR}/bash_completion"; fi
 } >/dev/null 2>&1
 EOF
 
+ARG DEBIAN_FRONTEND=noninteractive
 RUN <<-EOF
 set -eu
-git clone https://github.com/nvm-sh/nvm.git "${NVM_DIR}"
-git checkout "$(git tag -l 'v*' --sort=-v:refname | head -n 1)"
-. /etc/profile
-nvm install --latest-npm --no-progress --default node
+apt-get update
+apt-get install libatomic1
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+mkdir -p "${NVM_DIR}"
+NVM_TAG="$(basename "$(curl -LsSo /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)")"
+[ -n "${NVM_TAG}" ] && [ "${NVM_TAG}" != "latest" ]
+curl -LsSf "https://github.com/nvm-sh/nvm/archive/refs/tags/${NVM_TAG}.tar.gz" | tar -xz --strip-components=1 -C "${NVM_DIR}"
+bash -c '
+. "${NVM_DIR}/nvm.sh"
+nvm install --latest-npm --no-progress --default node || exit 1
+set -eu
+ln -sfn "$(dirname "$(dirname "$(command -v node)")")" "${NVM_DIR}/current"
 npm install --global --allow-scripts=pnpm,yarn pnpm yarn
+'
 EOF
 
 RUN <<-EOF
