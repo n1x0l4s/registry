@@ -7,10 +7,16 @@ on:
       - 'rc/*'
     paths:
       - 'docker.io/lrwx/java/**'
+      - 'tests/run.sh'
+      - 'tests/common.sh'
+      - 'tests/java.sh'
       - '.github/workflows/docker-io-lrwx-java.yml'
   pull_request:
     paths:
       - 'docker.io/lrwx/java/**'
+      - 'tests/run.sh'
+      - 'tests/common.sh'
+      - 'tests/java.sh'
       - '.github/workflows/docker-io-lrwx-java.yml'
   workflow_call:
     inputs:
@@ -112,16 +118,17 @@ jobs:
 
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up multiarch support
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up container builder
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to DockerHub
-        uses: docker/login-action@v4
+        if: ${{ github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -133,7 +140,7 @@ jobs:
           RAW_FLAVOUR="${{ matrix.flavour }}"
           case "${RAW_FLAVOUR}" in
             jdk|develop|dev) FLAVOUR="jdk" ;;
-            jre|runtime|rtm) FLAVOUR="jre" ;;
+            jre|runtime|rt) FLAVOUR="jre" ;;
             *)
               echo "ERR: Unknown flavour '${RAW_FLAVOUR}'" >&2
               exit 1
@@ -196,15 +203,15 @@ jobs:
 
           INPUT_BASE_TAG="${{ inputs.base_tag || github.event.inputs.BASE_TAG }}"
           BASE_TAG="${INPUT_BASE_TAG}"
-          RUN_USER="java"
+          RUN_USER="rt"
           if [ "${FLAVOUR}" = "jdk" ]; then
             RUN_USER="root"
           fi
           IS_FLOATING="false"
           if [ -z "${BASE_TAG}" ] || [ "${BASE_TAG}" = "null" ]; then
             case "${FLAVOUR}" in
-              jdk) BASE_TAG="dev" ;;
-              *)   BASE_TAG="rtm" ;;
+              jdk) BASE_TAG="develop" ;;
+              *)   BASE_TAG="runtime" ;;
             esac
             [ "${IS_LTS}" = "true" ] && IS_FLOATING="true"
           fi
@@ -224,7 +231,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: lrwx/java
           tags: |
@@ -240,17 +247,38 @@ jobs:
             type=raw,value=jdk-${{ steps.env.outputs.MAJOR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jdk' }}
             type=raw,value=jre,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
             type=raw,value=runtime,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
-            type=raw,value=rtm,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=rt,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
             type=raw,value=jre-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
-            type=raw,value=rtm-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
+            type=raw,value=rt-lts,enable=${{ steps.env.outputs.FLAVOUR == 'jre' && steps.env.outputs.IS_FLOATING == 'true' }}
             type=raw,value=jre-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
-            type=raw,value=rtm-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
+            type=raw,value=rt-${{ steps.env.outputs.MAJOR }},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
             type=raw,value=jre-${{ steps.env.outputs.MAJOR }}-git-{{commit_date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
             type=raw,value=jre-${{ steps.env.outputs.MAJOR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}},enable=${{ steps.env.outputs.FLAVOUR == 'jre' }}
             type=raw,value=${{ inputs.extra_tag || github.event.inputs.EXTRA_TAG }},enable=${{ (inputs.extra_tag || github.event.inputs.EXTRA_TAG) != '' }}
 
+      - name: Build container image for smoke testing (amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./docker.io/lrwx/java/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: lrwx/java:smoke-test
+          build-args: |
+            BASE_TAG=${{ steps.env.outputs.BASE_TAG }}
+            MAJOR=${{ steps.env.outputs.MAJOR }}
+            TEMURIN_TAG=${{ steps.env.outputs.TEMURIN_TAG }}
+            FLAVOUR=${{ steps.env.outputs.FLAVOUR }}
+            JAVA_MODULES=${{ steps.env.outputs.JAVA_MODULES }}
+            RUN_USER=${{ steps.env.outputs.RUN_USER }}
+            JLINK_ARGS=${{ steps.env.outputs.JLINK_ARGS }}
+          cache-from: type=gha,scope=java-${{ matrix.flavour }}-${{ steps.env.outputs.MAJOR }}
+
+      - name: Run smoke tests
+        run: ./tests/run.sh java lrwx/java:smoke-test "${{ steps.env.outputs.FLAVOUR }}"
+
       - name: Build and push container image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./docker.io/lrwx/java/Dockerfile

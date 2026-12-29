@@ -1,4 +1,4 @@
-ARG BASE_TAG="dev" MAJOR="25" TEMURIN_TAG="jdk"
+ARG BASE_TAG="develop" MAJOR="25" TEMURIN_TAG="jdk"
 # Stage 1: Builder stage using official Eclipse Temurin image
 FROM eclipse-temurin:${MAJOR}-${TEMURIN_TAG} AS builder
 
@@ -29,7 +29,7 @@ RUN <<-EOF
 set -eu
 if [ "${RUN_USER}" != "root" ]; then
     groupadd -g 1000 "${RUN_USER}"
-    useradd -u 1000 -g "${RUN_USER}" -d "${JAVA_HOME}" "${RUN_USER}"
+    useradd -u 1000 -g "${RUN_USER}" -m -s /bin/bash "${RUN_USER}"
     chown -R "${RUN_USER}:${RUN_USER}" "${JAVA_HOME}"
 fi
 EOF

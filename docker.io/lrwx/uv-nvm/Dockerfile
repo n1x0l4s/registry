@@ -65,3 +65,15 @@ else
     uv cache clean
 fi
 EOF
+
+ARG RUN_USER="root"
+RUN <<-EOF
+set -eu
+if [ "${RUN_USER}" != "root" ]; then
+    groupadd -g 1000 "${RUN_USER}"
+    useradd -u 1000 -g "${RUN_USER}" -m -s /bin/bash "${RUN_USER}"
+    chown -R "${RUN_USER}:${RUN_USER}" "${NVM_DIR}" "${UV_INSTALL_DIR}"
+fi
+EOF
+
+USER ${RUN_USER}

@@ -20,6 +20,7 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -eu
           echo "Checking PR promotion: ${HEAD_REF} -> ${BASE_REF}"
@@ -27,6 +28,14 @@ jobs:
             master)
               case "${HEAD_REF}" in
                 rc/*) echo "OK: rc/* -> master" ;;
+                dependabot/github_actions/*)
+                  if [ "${ACTOR}" = "dependabot[bot]" ]; then
+                    echo "OK: dependabot/github_actions/* -> master (actor=${ACTOR})"
+                  else
+                    echo "::error::Only dependabot[bot] may target 'master' from 'dependabot/github_actions/*' (got actor '${ACTOR}')."
+                    exit 1
+                  fi
+                  ;;
                 *)
                   echo "::error::PRs into 'master' must come from 'rc/*' (got '${HEAD_REF}'). Required flow: wip/* -> feat/* -> rc/* -> master."
                   exit 1
