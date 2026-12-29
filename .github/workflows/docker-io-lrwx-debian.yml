@@ -7,10 +7,16 @@ on:
       - 'rc/*'
     paths:
       - 'docker.io/lrwx/debian/**'
+      - 'tests/run.sh'
+      - 'tests/common.sh'
+      - 'tests/debian.sh'
       - '.github/workflows/docker-io-lrwx-debian.yml'
   pull_request:
     paths:
       - 'docker.io/lrwx/debian/**'
+      - 'tests/run.sh'
+      - 'tests/common.sh'
+      - 'tests/debian.sh'
       - '.github/workflows/docker-io-lrwx-debian.yml'
   workflow_call:
     inputs:
@@ -124,7 +130,7 @@ jobs:
 
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Populate default input variables
         id: env
@@ -142,7 +148,7 @@ jobs:
 
           IS_DEFAULT="false"
           case "${RAW_FLAVOUR}" in
-            stable|runtime|rtm)
+            stable|runtime|rt)
               FLAVOUR="stable"
               RELEASE="${INPUT_RELEASE:-stable-backports}"
               EXTRA_PKG="${RUNTIME_PKGS} ${EXTRA_PKG}"
@@ -180,27 +186,28 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up multiarch support
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up container builder
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to DockerHub
-        uses: docker/login-action@v4
+        if: ${{ github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: lrwx/debian
           tags: |
             type=raw,value=latest,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
             type=raw,value=stable,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
             type=raw,value=runtime,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
-            type=raw,value=rtm,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
+            type=raw,value=rt,enable=${{ steps.env.outputs.FLAVOUR == 'stable' && steps.env.outputs.IS_DEFAULT == 'true' }}
             type=raw,value=develop,enable=${{ steps.env.outputs.FLAVOUR == 'develop' && steps.env.outputs.IS_DEFAULT == 'true' }}
             type=raw,value=dev,enable=${{ steps.env.outputs.FLAVOUR == 'develop' && steps.env.outputs.IS_DEFAULT == 'true' }}
             type=raw,value=testing,enable=${{ steps.env.outputs.FLAVOUR == 'develop' && steps.env.outputs.IS_DEFAULT == 'true' }}
@@ -211,8 +218,27 @@ jobs:
             type=raw,value=${{ steps.env.outputs.FLAVOUR }}-{{date 'YYYYMMDDHHmmss' tz='${{ steps.env.outputs.TZ }}'}}
             type=raw,value=${{ inputs.extra_tag || github.event.inputs.EXTRA_TAG }},enable=${{ (inputs.extra_tag || github.event.inputs.EXTRA_TAG) != '' }}
 
+      - name: Build container image for smoke testing (amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./docker.io/lrwx/debian/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: lrwx/debian:smoke-test
+          build-args: |
+            RELEASE=${{ steps.env.outputs.RELEASE }}
+            TZ=${{ steps.env.outputs.TZ }}
+            APT_MIRROR=${{ steps.env.outputs.APT_MIRROR }}
+            EXTRA_PKG=${{ steps.env.outputs.EXTRA_PKG }}
+            UPSTREAM_REV=${{ steps.env.outputs.UPSTREAM_REV }}
+          cache-from: type=gha,scope=debian-${{ matrix.flavour }}
+
+      - name: Run smoke tests
+        run: ./tests/run.sh debian lrwx/debian:smoke-test "${{ steps.env.outputs.FLAVOUR }}"
+
       - name: Build and push container image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./docker.io/lrwx/debian/Dockerfile

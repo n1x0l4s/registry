@@ -1,9 +1,17 @@
 ARG BASE_TAG="runtime"
 FROM lrwx/uv-nvm:${BASE_TAG}
 
+USER root
+
 ARG TCCLI_VERSION=""
-RUN uv tool install --no-cache "tccli${TCCLI_VERSION:+==${TCCLI_VERSION}}"
-VOLUME [ "/root/.tccli" ]
+RUN <<-EOF
+set -eu
+if ! id rt >/dev/null 2>&1; then
+    groupadd -g 1000 rt
+    useradd -u 1000 -g rt -m -s /bin/bash rt
+fi
+uv tool install --no-cache "tccli${TCCLI_VERSION:+==${TCCLI_VERSION}}"
+EOF
 
 ARG DEBIAN_FRONTEND=noninteractive UACME_REV=""
 ENV UACME_VERBOSE="2" UACME_TYPE="dns-01"
@@ -19,8 +27,10 @@ else
 fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
+mkdir -p /home/rt/.tccli /etc/ssl/uacme
+chown -R rt:rt "${UV_INSTALL_DIR:-/opt/uv}" /home/rt /etc/ssl/uacme
 EOF
-VOLUME [ "/etc/ssl/uacme" ]
+VOLUME [ "/home/rt/.tccli", "/etc/ssl/uacme" ]
 
 COPY <<'EOF' /usr/local/bin/uacme-hook.sh
 #!/usr/bin/env bash
@@ -176,6 +186,8 @@ case "$1" in
 esac
 EOF
 RUN chmod a+x /usr/local/bin/uacme-hook.sh
+
+USER rt
 
 
 ## Simple test for current release - verify tccli is accessible via uvx

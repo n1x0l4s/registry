@@ -40,3 +40,30 @@ apt-get update
 [ -n "${EXTRA_PKG:-}" ] && apt-get install ${EXTRA_PKG}
 apt-get full-upgrade; apt-get clean; rm -rf /var/lib/apt/lists/*
 EOF
+
+COPY <<'EOF' /etc/profile.d/ps1.sh
+case "$-" in
+    *i*) ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+_ps1_user="$(id -un 2>/dev/null || printf '%s' "${USER:-$(id -u 2>/dev/null || printf 'unknown')}")"
+_ps1_host="$(uname -n 2>/dev/null || printf 'localhost')"
+_ps1_host="${_ps1_host%%.*}"
+if [ "$(id -u 2>/dev/null || printf '1')" -eq 0 ]; then
+    _ps1_sym='#'
+else
+    _ps1_sym='$'
+fi
+PS1="[${_ps1_user}@\${CONTAINER_NAME:-${_ps1_host}}] \$? ${_ps1_sym} "
+export PS1
+unset _ps1_user _ps1_host _ps1_sym
+EOF
+
+RUN <<-EOF
+set -eu
+for rc in /root/.bashrc /etc/skel/.bashrc; do
+    if [ -f "${rc}" ] && ! grep -q '/etc/profile.d/ps1.sh' "${rc}"; then
+        printf '\n[ -r /etc/profile.d/ps1.sh ] && . /etc/profile.d/ps1.sh\n' >> "${rc}"
+    fi
+done
+EOF

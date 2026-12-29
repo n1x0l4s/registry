@@ -425,14 +425,14 @@ jobs:
               echo "| --- | --- | --- |"
               jq -r '
                 [
-                  ["lrwx/debian", "stable (latest/rtm)", (.debian.stable // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
+                  ["lrwx/debian", "stable (latest/rt)", (.debian.stable // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
                   ["lrwx/debian", "develop (dev/testing)", (.debian.develop // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
                   ["lrwx/debian", "sid (unstable)", (.debian.sid // {} | "img=" + ((.image_digest // "-") | .[0:19]) + ", apt=" + ((.apt_hash // "-") | .[0:12]))],
                   ["lrwx/java", "jdk (latest/dev)", (.java.jdk // {} | "java=" + (.major // "-") + ", temurin=" + ((.temurin_digest // "-") | .[0:19]) + ", base=" + (.base // "-"))],
-                  ["lrwx/java", "jre (rtm)", (.java.jre // {} | "java=" + (.major // "-") + ", temurin=" + ((.temurin_digest // "-") | .[0:19]) + ", base=" + (.base // "-"))],
+                  ["lrwx/java", "jre (rt)", (.java.jre // {} | "java=" + (.major // "-") + ", temurin=" + ((.temurin_digest // "-") | .[0:19]) + ", base=" + (.base // "-"))],
                   ["lrwx/uv-nvm", "stable (latest)", (.uv_nvm.stable // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
                   ["lrwx/uv-nvm", "lts", (.uv_nvm.lts // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
-                  ["lrwx/uv-nvm", "runtime (rtm)", (.uv_nvm.runtime // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
+                  ["lrwx/uv-nvm", "runtime (rt)", (.uv_nvm.runtime // {} | "nvm=" + (.nvm // "-") + ", node=" + (.node // "-") + ", uv=" + (.uv // "-") + ", python=" + (.python // "-") + ", base=" + (.base // "-"))],
                   ["lrwx/tccli", "latest", (.tccli // {} | "tccli=" + (.version // "-") + ", base=" + (.base // "-"))]
                 ] | .[] | "| `\(.[0])` | `\(.[1])` | `\(.[2])` |"
               ' versions.json
