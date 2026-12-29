@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - 'master'
-      - 'feat/*'
+      - 'rc/*'
     paths:
       - 'docker.io/lrwx/tccli/**'
       - '.github/workflows/docker-io-lrwx-tccli.yml'
