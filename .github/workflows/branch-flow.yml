@@ -1,0 +1,57 @@
+name: Branch Flow Guard
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches:
+      - 'master'
+      - 'rc/*'
+      - 'feat/*'
+
+permissions:
+  contents: read
+
+jobs:
+  branch-flow:
+    name: branch-flow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce wip/* -> feat/* -> rc/* -> master
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -eu
+          echo "Checking PR promotion: ${HEAD_REF} -> ${BASE_REF}"
+          case "${BASE_REF}" in
+            master)
+              case "${HEAD_REF}" in
+                rc/*) echo "OK: rc/* -> master" ;;
+                *)
+                  echo "::error::PRs into 'master' must come from 'rc/*' (got '${HEAD_REF}'). Required flow: wip/* -> feat/* -> rc/* -> master."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            rc/*)
+              case "${HEAD_REF}" in
+                feat/*) echo "OK: feat/* -> rc/*" ;;
+                *)
+                  echo "::error::PRs into 'rc/*' must come from 'feat/*' (got '${HEAD_REF}'). Required flow: wip/* -> feat/* -> rc/* -> master."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            feat/*)
+              case "${HEAD_REF}" in
+                wip/*) echo "OK: wip/* -> feat/*" ;;
+                *)
+                  echo "::error::PRs into 'feat/*' must come from 'wip/*' (got '${HEAD_REF}'). Required flow: wip/* -> feat/* -> rc/* -> master."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "OK: no branch-flow restriction on target '${BASE_REF}'"
+              ;;
+          esac

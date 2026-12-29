@@ -2,6 +2,9 @@ name: Build and Push UV-NVM
 
 on:
   push:
+    branches:
+      - 'master'
+      - 'feat/*'
     paths:
       - 'docker.io/lrwx/uv-nvm/**'
       - '.github/workflows/docker-io-lrwx-uv-nvm.yml'
@@ -80,11 +83,8 @@ jobs:
       - name: Select target flavours
         id: set
         run: |
-          if [ "${{ github.event_name }}" = "workflow_call" ]; then
-            FLAVOUR="${{ inputs.flavour || 'stable' }}"
-            printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            FLAVOUR="${{ github.event.inputs.FLAVOUR || 'stable' }}"
+          FLAVOUR="${{ inputs.flavour }}"
+          if [ -n "${FLAVOUR}" ]; then
             printf 'flavours=["%s"]\n' "${FLAVOUR}" >> "${GITHUB_OUTPUT}"
           else
             echo 'flavours=["stable","lts","runtime"]' >> "${GITHUB_OUTPUT}"
@@ -95,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     concurrency:
       group: uv-nvm-${{ github.ref }}-${{ matrix.flavour }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
     strategy:
       fail-fast: false
       matrix:
@@ -205,7 +205,7 @@ jobs:
           context: .
           file: ./docker.io/lrwx/uv-nvm/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
